@@ -16,6 +16,8 @@ from .commands import (
     version,
 )
 
+from .commands.sso_handoff import app as sso_handoff_app
+
 app = typer.Typer(help="AWS CLI Tools")
 
 inventory_app = typer.Typer(
@@ -27,6 +29,7 @@ inventory_app.command(name="commitment")(commitment_inventory)
 inventory_app.command(name="ri")(ri_inventory)
 inventory_app.command(name="sp")(sp_inventory)
 app.add_typer(inventory_app, name="inventory")
+app.add_typer(sso_handoff_app, name="sso-handoff")
 
 app.command()(login)
 app.command(name="region-loop")(region_loop)

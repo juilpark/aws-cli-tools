@@ -10,7 +10,7 @@
 
 ## Versioning Policy
 
-- Current application version: `0.2.0`
+- Current application version: `0.10.0`
 - Do not bump the MAJOR version unless the user explicitly asks for it.
 - Bump the MINOR version when existing functionality is changed in a meaningful way or new functionality is added.
 - Bump the PATCH version for typo fixes, bug fixes, and internal refactors that do not intentionally expand the feature set.

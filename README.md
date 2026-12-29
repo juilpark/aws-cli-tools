@@ -5,6 +5,7 @@
 
 ## 무엇을 할 수 있나요?
 
+- `sso-handoff`: macOS에서 검증한 IAM Identity Center 임시 자격 증명을 Docker에 전달합니다.
 - `login`: STS 임시 세션 토큰을 받아 `~/.aws/credentials`와 `~/.aws/config`를 갱신합니다.
 - `region-loop`: 입력한 `aws ...` 명령을 모든 AWS 리전에 반복 실행합니다.
 - `resolve-instance`: 인스턴스 ID, IP, Name 태그로 EC2 인스턴스를 찾아 리전과 메타데이터를 출력합니다.
@@ -39,6 +40,75 @@ uv sync
 ```bash
 uv run aws-cli-tools --help
 ```
+
+## macOS AWS SSO 자격 증명을 Hermes에 전달하기
+
+Mac의 AWS CLI v2와 기존 IAM Identity Center 계정을 사용합니다. Hermes 이미지에는 AWS CLI, Terraform, Python 3.11 이상이 필요합니다. 로컬 Docker Desktop에서 Hermes를 실행하고, LaunchAgent는 Mac에 로그인한 사용자로 실행합니다.
+
+1. **Mac에서 읽기 전용 SSO 프로필로 로그인합니다.** 기존 프로필이 없다면 `aws configure sso --profile hermes-readonly`를 실행해 읽기 전용 권한 세트를 선택합니다. SSO 프로필은 Mac의 `~/.aws/config`에 둡니다. 아래 파일을 저장소 밖에 만들고 실제 값으로 채웁니다.
+
+   ```bash
+   mkdir -p -m 700 "$HOME/.config/aws-cli-tools/sso-handoff"
+   command -v aws
+   ```
+
+   `~/.config/aws-cli-tools/sso-handoff/settings.toml` 예시
+
+   ```toml
+   profile = "hermes-readonly"
+   account_id = "<12자리 AWS 계정 ID>"
+   permission_set = "<정확한 읽기 전용 권한 세트 이름>"
+   aws_cli = "/opt/homebrew/bin/aws" # command -v aws 결과로 교체
+   ```
+
+   ```bash
+   uv sync
+   uv run aws-cli-tools sso-handoff login
+   ```
+
+   AWS CLI가 Mac 브라우저에서 로그인을 시작합니다. 갱신기는 지정한 SSO 프로필의 계정과 권한 세트를 확인하고, 내보낸 임시 자격 증명으로 STS를 호출해 계정과 `AWSReservedSSO_<권한 세트>_<접미사>` 역할이 일치할 때만 전달합니다. [AWS CLI SSO 설정](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html) · [Identity Center 역할 이름](https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html)
+
+2. **Mac 사용자 LaunchAgent를 설치합니다.** 기본 간격은 10분이며 설치 직후에도 갱신합니다. 다른 간격을 쓰려면 설치할 때 `--interval <초>`를 지정합니다. LaunchAgent가 설치된 CLI 경로를 사용하므로 저장소나 가상환경을 옮기기 전에 제거하세요. [Apple launchd 안내](https://support.apple.com/guide/terminal/script-management-with-launchd-apdc6c1077b/mac)
+
+   ```bash
+   uv run aws-cli-tools sso-handoff install
+   uv run aws-cli-tools sso-handoff refresh
+   uv run aws-cli-tools sso-handoff status
+   ```
+
+3. **Hermes에 handoff 디렉터리만 읽기 전용으로 마운트합니다.** 기존 Compose 파일의 Hermes 서비스에 아래 항목을 병합합니다. 디렉터리 단위 마운트를 사용하면 호스트가 자격 증명 파일을 원자적으로 교체한 뒤 컨테이너가 새 파일을 읽을 수 있습니다. [Docker bind mounts](https://docs.docker.com/engine/storage/bind-mounts/)
+
+   ```yaml
+   services:
+     hermes:
+       volumes:
+         - "${HOME}/.config/aws-cli-tools/sso-handoff/handoff:/run/aws-handoff:ro"
+       environment:
+         AWS_PROFILE: hermes-handoff
+         AWS_CONFIG_FILE: /run/aws-handoff/config
+         AWS_SHARED_CREDENTIALS_FILE: /dev/null
+         AWS_EC2_METADATA_DISABLED: "true"
+   ```
+
+   파일은 `0600`, handoff 디렉터리는 `0700`으로 유지합니다. Docker Desktop에서 Hermes 실행 사용자가 이 마운트를 읽을 수 있는지 확인하세요. Mac의 `~/.aws`, SSO 캐시, 관리자 자격 증명, 상위 디렉터리와 갱신기 설정은 마운트하지 마세요. Hermes의 기존 설정에서 자격 증명을 지정하는 환경 변수와 Terraform backend/provider의 별도 프로필·키·역할 재지정도 제거하세요.
+
+4. **컨테이너에서 계정과 역할을 확인합니다.** AWS CLI와 Terraform은 생성된 `hermes-handoff` 프로필의 `credential_process`를 사용합니다. 컨테이너의 기존 작업 디렉터리에서 필요한 Terraform 초기화가 끝나면 `terraform plan`을 실행할 수 있습니다. S3 백엔드가 잠금 파일을 만들거나 삭제하도록 구성되어 있으면 잠금에 쓰기 권한이 필요할 수 있으므로 현재 백엔드 설정을 확인하세요. [AWS credential_process 형식](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sourcing-external.html) · [Terraform S3 백엔드 권한](https://developer.hashicorp.com/terraform/language/backend/s3)
+
+   ```bash
+   docker compose exec hermes aws sts get-caller-identity
+   ```
+
+5. **SSO 세션이 만료되면 Mac에서 다시 로그인합니다.** 갱신이 실패해도 마지막으로 검증한 자격 증명 파일을 보존합니다. 파일의 만료 시각이 지나면 컨테이너의 읽기 스크립트가 자격 증명을 반환하지 않습니다.
+
+   ```bash
+   uv run aws-cli-tools sso-handoff status
+   uv run aws-cli-tools sso-handoff login
+   uv run aws-cli-tools sso-handoff refresh
+   ```
+
+사용을 중단하거나 전달 대상 프로필을 바꾸기 전에는 `uv run aws-cli-tools sso-handoff remove`를 실행하세요. 이 명령은 LaunchAgent와 전달 파일을 제거하며 Mac의 SSO 세션과 로컬 설정을 보존합니다.
+
+**AWS 읽기 전용 권한은 IAM 정책이 강제합니다.** STS는 내보낸 자격 증명이 지정한 계정과 역할 소속인지를 확인합니다. 그 역할에 쓰기 권한이 있는지는 해당 권한 세트의 정책에서 확인해야 합니다. 컨테이너는 읽기 전용 마운트에서도 자격 증명을 복사할 수 있으며 복사한 자격 증명은 만료 전까지 해당 역할의 권한으로 사용할 수 있습니다. [cloudonaut 자격 증명 전달 방식](https://cloudonaut.io/secure-aws-credentials-for-claude-code-and-coding-agents/)
 
 ## 빠른 시작
 
@@ -394,7 +464,7 @@ uv run python3 main.py --help
 
 ### 버전 정보
 
-현재 문서 기준 최신 애플리케이션 버전은 `0.9.0`입니다.
+현재 문서 기준 최신 애플리케이션 버전은 `0.10.0`입니다.
 
 ## 개발 메모
 
