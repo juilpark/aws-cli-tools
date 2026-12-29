@@ -214,3 +214,29 @@ def test_describe_instances_by_ids_in_region_wraps_client_errors(
             assert error.profile == "default"
         else:
             raise AssertionError("Expected describe_instances_by_ids_in_region to wrap the client error")
+
+
+def test_first_ip_match_skips_later_pages_and_public_ip_lookup(
+    aws_client_factory,
+    stubbed_session_factory,
+    monkeypatch,
+):
+    region = "ap-northeast-2"
+    target = "10.0.0.15"
+    instance_id = "i-0123456789abcdef0"
+    ec2_client = aws_client_factory("ec2", region)
+    monkeypatch.setattr(
+        instances_module, "get_default_session",
+        lambda: stubbed_session_factory({("ec2", region): ec2_client}),
+    )
+    with Stubber(ec2_client) as stubber:
+        stubber.add_response(
+            "describe_instances",
+            {"Reservations": [{"Instances": [{"InstanceId": instance_id}]}], "NextToken": "later-page"},
+            {"Filters": [{"Name": "private-ip-address", "Values": [target]}]},
+        )
+        matches = instances_module.resolve_instance_matches_in_region(
+            region, target, "ip", first_match_only=True,
+        )
+
+    assert [match["instance_id"] for match in matches] == [instance_id]

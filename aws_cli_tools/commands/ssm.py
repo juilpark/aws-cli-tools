@@ -1,3 +1,4 @@
+import asyncio
 import os
 import shlex
 import shutil
@@ -7,7 +8,7 @@ import typer
 from botocore.exceptions import BotoCoreError, ClientError
 from rich.panel import Panel
 
-from ..cache import cache_resolve_result, get_cached_resolve_result
+from ..cache import get_cached_resolve_result
 from ..constants import DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_MAX_ATTEMPTS, DEFAULT_PROFILE, DEFAULT_READ_TIMEOUT_SECONDS
 from ..errors import AwsOperationError, is_request_expired_error
 from ..instances import resolve_instance_matches
@@ -35,7 +36,12 @@ def run_ssm_browser(
         read_timeout=read_timeout,
         max_attempts=max_attempts,
     )
-    return browser.run(), browser.loading_error
+    # Own the loop so a selection can return while the worker's AWS calls are pending.
+    loop = asyncio.new_event_loop()
+    try:
+        return browser.run(loop=loop), browser.loading_error
+    finally:
+        loop.close()
 
 
 def ssm(
@@ -75,7 +81,6 @@ def ssm(
         has_reauthenticated = False
         while True:
             cache_hit = False
-            preview_command_printed = False
             match: Optional[InstanceMatch] = None
 
             try:
@@ -96,56 +101,18 @@ def ssm(
                     if matches is not None:
                         cache_hit = True
                     else:
-
-                        def print_first_match_command(found_match: InstanceMatch) -> None:
-                            nonlocal preview_command_printed
-                            if preview_command_printed:
-                                return
-
-                            preview_command_printed = True
-                            console.print(
-                                Panel.fit(
-                                    "First match found. You can use this command right away:",
-                                    border_style="cyan",
-                                    title="SSM Preview",
-                                )
-                            )
-                            console.print(
-                                f"[bold]{' '.join(shlex.quote(part) for part in build_ssm_command(found_match))}[/bold]"
-                            )
-
                         matches = resolve_instance_matches(
                             target,
-                            on_first_match=print_first_match_command,
                             connect_timeout=connect_timeout,
                             read_timeout=read_timeout,
                             max_attempts=max_attempts,
+                            first_match_only=True,
                         )
-                        if len(matches) == 1:
-                            cache_resolve_result(target, matches)
 
                     if not matches:
                         typer.secho(f"No instance found for [{target}].", fg=typer.colors.RED, err=True)
                         raise typer.Exit(code=1)
-
-                    if len(matches) > 1:
-                        match = SsmSelectionApp(
-                            initial_matches=sorted(
-                                matches,
-                                key=lambda item: (
-                                    item["region"],
-                                    (item.get("name") or "").lower(),
-                                    item["instance_id"],
-                                ),
-                            ),
-                            title_text=f"SSM Matches for {target}",
-                            status_text=f"{len(matches)} instance(s) matched [{target}]. Use arrow keys to choose one.",
-                            live_load=False,
-                        ).run()
-                        if match is None:
-                            raise typer.Exit(code=1)
-                    else:
-                        match = matches[0]
+                    match = matches[0]
 
                 if match is None:
                     typer.secho("No instance was selected.", fg=typer.colors.RED, err=True)

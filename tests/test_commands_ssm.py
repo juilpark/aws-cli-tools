@@ -1,4 +1,6 @@
+import asyncio
 import importlib
+from threading import Event
 import typer
 from unittest.mock import Mock
 
@@ -118,7 +120,7 @@ def test_ssm_without_target_can_bypass_browser_cache(monkeypatch, cli_runner, sa
     )
 
 
-def test_ssm_uses_selector_for_ambiguous_matches(monkeypatch, cli_runner):
+def test_ssm_connects_to_first_result_without_opening_selector(monkeypatch, cli_runner):
     ssm_module = importlib.import_module("aws_cli_tools.commands.ssm")
 
     matches = [
@@ -127,7 +129,8 @@ def test_ssm_uses_selector_for_ambiguous_matches(monkeypatch, cli_runner):
     ]
     monkeypatch.setattr(ssm_module.shutil, "which", lambda binary: "/usr/local/bin/aws")
     monkeypatch.setattr(ssm_module, "get_cached_resolve_result", lambda target: None)
-    monkeypatch.setattr(ssm_module, "resolve_instance_matches", lambda target, **kwargs: matches)
+    resolver = Mock(return_value=matches[:1])
+    monkeypatch.setattr(ssm_module, "resolve_instance_matches", resolver)
     monkeypatch.setattr(ssm_module.console, "print", lambda *args, **kwargs: None)
     monkeypatch.setattr(ssm_module, "print_instance_matches", lambda matches: None)
     monkeypatch.setattr(
@@ -136,16 +139,8 @@ def test_ssm_uses_selector_for_ambiguous_matches(monkeypatch, cli_runner):
         lambda match: ["aws", "ssm", "start-session", "--target", match["instance_id"], "--region", match["region"], "--profile", "default"],
     )
 
-    selector_kwargs = {}
-
-    class FakeSelectorApp:
-        def __init__(self, **kwargs):
-            selector_kwargs.update(kwargs)
-
-        def run(self):
-            return matches[0]
-
-    monkeypatch.setattr(ssm_module, "SsmSelectionApp", FakeSelectorApp)
+    selector = Mock(side_effect=AssertionError("direct lookup must not open the selector"))
+    monkeypatch.setattr(ssm_module, "SsmSelectionApp", selector)
 
     exec_calls = []
 
@@ -158,24 +153,20 @@ def test_ssm_uses_selector_for_ambiguous_matches(monkeypatch, cli_runner):
     result = cli_runner.invoke(app, ["ssm", "web"])
 
     assert result.exit_code == 0
-    assert [match["instance_id"] for match in selector_kwargs["initial_matches"]] == ["i-a", "i-b"]
-    assert selector_kwargs["live_load"] is False
+    assert resolver.call_args.kwargs["first_match_only"] is True
+    selector.assert_not_called()
     assert exec_calls[0][1][-6:] == ["--target", "i-b", "--region", "us-west-2", "--profile", "default"]
 
 
-def test_ssm_caches_single_resolved_match_before_exec(monkeypatch, cli_runner, sample_match):
+def test_ssm_does_not_cache_partial_results_for_full_resolver(monkeypatch, cli_runner, sample_match):
     ssm_module = importlib.import_module("aws_cli_tools.commands.ssm")
 
     monkeypatch.setattr(ssm_module.shutil, "which", lambda binary: "/usr/local/bin/aws")
     monkeypatch.setattr(ssm_module, "get_cached_resolve_result", lambda target: None)
 
-    def fake_resolve_instance_matches(target, on_first_match=None, **kwargs):
-        on_first_match(sample_match[0])
-        return sample_match
-
-    monkeypatch.setattr(ssm_module, "resolve_instance_matches", fake_resolve_instance_matches)
+    monkeypatch.setattr(ssm_module, "resolve_instance_matches", Mock(return_value=sample_match))
     cache_resolve_result = Mock()
-    monkeypatch.setattr(ssm_module, "cache_resolve_result", cache_resolve_result)
+    monkeypatch.setattr(ssm_module, "cache_resolve_result", cache_resolve_result, raising=False)
     monkeypatch.setattr(ssm_module.console, "print", lambda *args, **kwargs: None)
     monkeypatch.setattr(ssm_module, "print_instance_matches", lambda matches: None)
     monkeypatch.setattr(
@@ -195,7 +186,7 @@ def test_ssm_caches_single_resolved_match_before_exec(monkeypatch, cli_runner, s
     result = cli_runner.invoke(app, ["ssm", "example-instance"])
 
     assert result.exit_code == 0
-    cache_resolve_result.assert_called_once_with("example-instance", sample_match)
+    cache_resolve_result.assert_not_called()
     assert exec_calls[0][0] == "/usr/local/bin/aws"
 
 
@@ -270,7 +261,7 @@ def test_run_ssm_browser_returns_selection_and_loading_error(monkeypatch, sample
             self.kwargs = kwargs
             self.loading_error = RuntimeError("load failed")
 
-        def run(self):
+        def run(self, *, loop):
             return sample_match[0]
 
     monkeypatch.setattr(ssm_module, "SsmSelectionApp", FakeBrowser)
@@ -318,3 +309,46 @@ def test_ssm_prints_aws_error_after_retry_is_exhausted(monkeypatch, cli_runner):
 
     assert result.exit_code == 1
     print_aws_error.assert_called_once()
+
+
+def test_run_ssm_browser_returns_before_pending_load_finishes(monkeypatch, sample_match):
+    ssm_module = importlib.import_module("aws_cli_tools.commands.ssm")
+    release_load = Event()
+    load_finished = Event()
+
+    class HeadlessBrowser(ssm_module.SsmSelectionApp):
+        def __init__(self, **kwargs):
+            super().__init__(initial_matches=sample_match, **kwargs)
+
+        def load_candidates(self):
+            release_load.wait(5)
+            load_finished.set()
+
+        def run(self, **kwargs):
+            started = Event()
+            load_candidates = self.load_candidates
+
+            def load():
+                started.set()
+                load_candidates()
+
+            self.load_candidates = load
+
+            async def select(pilot):
+                async with asyncio.timeout(3):
+                    while not started.is_set():
+                        await asyncio.sleep(0.01)
+                await pilot.press("enter")
+
+            return super().run(headless=True, auto_pilot=select, **kwargs)
+
+    monkeypatch.setattr(ssm_module, "SsmSelectionApp", HeadlessBrowser)
+    try:
+        selection, error = ssm_module.run_ssm_browser(
+            use_cached_results=True, connect_timeout=3, read_timeout=5, max_attempts=1,
+        )
+        assert selection == sample_match[0]
+        assert error is None
+        assert not load_finished.is_set()
+    finally:
+        release_load.set()

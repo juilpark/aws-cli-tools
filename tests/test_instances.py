@@ -1,3 +1,5 @@
+from threading import Event
+
 from botocore.exceptions import BotoCoreError, ClientError, ConnectTimeoutError
 
 import aws_cli_tools.instances as instances_module
@@ -19,15 +21,12 @@ class FakeExecutor:
     def __init__(self, max_workers):
         self.max_workers = max_workers
 
-    def __enter__(self):
-        return self
+    def shutdown(self, *, wait, cancel_futures):
+        pass
 
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def submit(self, func, *args):
+    def submit(self, func, *args, **kwargs):
         try:
-            return FakeFuture(result=func(*args))
+            return FakeFuture(result=func(*args, **kwargs))
         except Exception as error:
             return FakeFuture(error=error)
 
@@ -83,7 +82,7 @@ def test_resolve_instance_matches_in_region_wraps_initial_boto_errors(monkeypatc
 def test_resolve_instance_matches_in_region_wraps_public_ip_lookup_errors(monkeypatch):
     calls = []
 
-    def fake_paginate(region, filter_name, filter_values, connect_timeout, read_timeout, max_attempts):
+    def fake_paginate(region, filter_name, filter_values, connect_timeout, read_timeout, max_attempts, *, first_match_only=False):
         calls.append(filter_name)
         if filter_name == "private-ip-address":
             return [
@@ -130,7 +129,7 @@ def test_resolve_instance_matches_skips_cached_regions_deduplicates_and_reports_
     secho_calls = []
     monkeypatch.setattr(instances_module.typer, "secho", lambda message, **kwargs: secho_calls.append(message))
 
-    def fake_resolve(region, target, target_kind, connect_timeout, read_timeout, max_attempts):
+    def fake_resolve(region, target, target_kind, connect_timeout, read_timeout, max_attempts, *, first_match_only=False):
         if region == "ap-northeast-2":
             return [
                 {
@@ -183,7 +182,7 @@ def test_resolve_instance_matches_caches_skippable_region_failures(monkeypatch):
     monkeypatch.setattr(instances_module, "cache_region_failure", lambda region, error: cached.append((region, str(error))))
     monkeypatch.setattr(instances_module.typer, "secho", lambda message, **kwargs: secho_calls.append(message))
 
-    def fake_resolve(region, target, target_kind, connect_timeout, read_timeout, max_attempts):
+    def fake_resolve(region, target, target_kind, connect_timeout, read_timeout, max_attempts, *, first_match_only=False):
         if region == "ap-northeast-2":
             return []
         raise AwsOperationError(
@@ -204,3 +203,28 @@ def test_resolve_instance_matches_caches_skippable_region_failures(monkeypatch):
 
 def test_describe_instances_by_ids_in_region_returns_empty_for_empty_input():
     assert instances_module.describe_instances_by_ids_in_region("ap-northeast-2", []) == []
+
+
+def test_first_match_returns_while_another_region_is_still_searching(monkeypatch, sample_match):
+    slow_started = Event()
+    release_slow = Event()
+    slow_finished = Event()
+    monkeypatch.setattr(instances_module, "get_enabled_regions", lambda: ["us-west-2", "ap-northeast-2"])
+    monkeypatch.setattr(instances_module, "get_region_failure_entry", lambda region: None)
+
+    def resolve(region, *args, first_match_only):
+        assert first_match_only
+        if region == "us-west-2":
+            slow_started.set()
+            release_slow.wait(5)
+            slow_finished.set()
+            return []
+        assert slow_started.wait(5)
+        return sample_match
+
+    monkeypatch.setattr(instances_module, "resolve_instance_matches_in_region", resolve)
+    try:
+        assert instances_module.resolve_instance_matches("web", first_match_only=True) == sample_match
+        assert not slow_finished.is_set()
+    finally:
+        release_slow.set()
