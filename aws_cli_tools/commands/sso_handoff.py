@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -25,9 +26,28 @@ def _run(action, *args):
 
 @app.command()
 def login():
-    """Open AWS IAM Identity Center login on the Mac."""
-    _run(sso_handoff.login)
+    """Set up the handoff on first use and open AWS IAM Identity Center login."""
+    _run(_login)
     typer.echo("SSO login completed. Install the LaunchAgent or run refresh.")
+
+
+def _login(paths):
+    if not paths.settings.exists() and not paths.settings.is_symlink():
+        if not sys.stdin.isatty():
+            raise sso_handoff.HandoffError("Run sso-handoff login in a terminal to complete first-time setup.")
+        typer.echo(
+            "Configure handoff for an existing read-only AWS SSO profile.\n"
+            "If you need to create a profile first, run aws configure sso --profile <name>."
+        )
+        profile = typer.prompt("AWS SSO profile name")
+        account_id = typer.prompt("Expected AWS account ID (12 digits)")
+        permission_set = typer.prompt("Expected read-only permission set name")
+        aws_cli = typer.prompt("Absolute path to AWS CLI", default=shutil.which("aws"))
+        sso_handoff.save_initial_settings(
+            paths, profile=profile, account_id=account_id, permission_set=permission_set, aws_cli=aws_cli,
+        )
+        typer.echo(f"Saved handoff settings to {paths.settings}")
+    sso_handoff.login(paths)
 
 
 @app.command()

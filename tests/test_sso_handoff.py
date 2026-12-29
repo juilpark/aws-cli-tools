@@ -4,6 +4,8 @@ import plistlib
 import stat
 import subprocess
 import sys
+from importlib import import_module
+from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -89,6 +91,65 @@ def test_login_uses_selected_sso_profile(paths, monkeypatch):
     handoff.login(paths)
     assert run.call_args.args[0] == [sys.executable, "sso", "login", "--profile", "chosen"]
     assert "AWS_PROFILE" not in run.call_args.kwargs["env"]
+
+
+@pytest.fixture
+def wizard_cli(paths, monkeypatch):
+    command = import_module("aws_cli_tools.commands.sso_handoff")
+    stdin = Mock()
+    stdin.isatty.return_value = True
+    monkeypatch.setattr(command, "sys", SimpleNamespace(platform="darwin", stdin=stdin))
+    monkeypatch.setenv("HOME", str(paths.home))
+    monkeypatch.setattr(command.shutil, "which", lambda _: sys.executable)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(handoff.subprocess, "run", run)
+    return stdin, run
+
+
+def test_login_creates_missing_settings_and_continues(paths, wizard_cli):
+    _, run = wizard_cli
+    paths.settings.unlink()
+    result = CliRunner().invoke(app, ["sso-handoff", "login"], input=f"chosen\n{ACCOUNT}\n{ROLE}\n\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Saved handoff settings" in result.output
+    assert handoff.load_settings(paths) == handoff.Settings("chosen", ACCOUNT, ROLE, sys.executable, "us-west-2")
+    assert stat.S_IMODE(paths.settings.stat().st_mode) == 0o600
+    assert run.call_args.args[0] == [sys.executable, "sso", "login", "--profile", "chosen"]
+
+
+def test_login_bypasses_wizard_for_existing_settings(paths, wizard_cli):
+    _, run = wizard_cli
+    before = paths.settings.read_bytes()
+    result = CliRunner().invoke(app, ["sso-handoff", "login"])
+
+    assert result.exit_code == 0, result.output
+    assert "AWS SSO profile name" not in result.output
+    assert paths.settings.read_bytes() == before
+    run.assert_called_once()
+
+
+def test_login_wizard_does_not_save_mismatched_role(paths, wizard_cli):
+    _, run = wizard_cli
+    paths.settings.unlink()
+    result = CliRunner().invoke(app, ["sso-handoff", "login"], input=f"chosen\n{ACCOUNT}\nOtherRole\n\n")
+
+    assert result.exit_code == 1
+    assert "does not match" in result.stderr
+    assert not paths.settings.exists()
+    run.assert_not_called()
+
+
+def test_login_without_terminal_explains_first_time_setup(paths, wizard_cli):
+    stdin, run = wizard_cli
+    stdin.isatty.return_value = False
+    paths.settings.unlink()
+    result = CliRunner().invoke(app, ["sso-handoff", "login"])
+
+    assert result.exit_code == 1
+    assert "in a terminal" in result.stderr
+    assert not paths.settings.exists()
+    run.assert_not_called()
 
 
 def test_refresh_verifies_exact_export_and_replaces_atomically(paths, monkeypatch):

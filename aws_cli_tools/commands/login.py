@@ -1,5 +1,7 @@
 import configparser
 import os
+import re
+import subprocess
 from typing import Optional
 
 import boto3
@@ -10,6 +12,32 @@ from ..aws_common import find_config_section, get_profile_region
 from ..constants import AWS_CONFIG_FILE, AWS_CREDENTIALS_FILE, AWS_DOT_AWS_DIR
 from ..errors import AwsOperationError
 from ..output import print_aws_error, prompt_mfa_token
+
+
+def _read_mfa_token_from_command() -> str | None:
+    command = os.getenv("AWS_MFA_TOKEN_COMMAND", "").strip()
+    if not command:
+        return None
+
+    typer.echo("Retrieving an MFA code using AWS_MFA_TOKEN_COMMAND...", err=True)
+    try:
+        result = subprocess.run(
+            command,
+            shell=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=True,
+        )
+        token = result.stdout.strip()
+        if re.fullmatch(rb"[0-9]{6}", token):
+            return token.decode("ascii")
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    typer.echo("AWS_MFA_TOKEN_COMMAND did not provide a valid OTP. Enter it manually.", err=True)
+    return None
 
 
 def run_login(
@@ -43,16 +71,15 @@ def run_login(
         sts = session.client("sts", region_name=sts_region)
 
         kwargs = {"DurationSeconds": duration}
-        if mfa_serial and token_code:
-            kwargs["SerialNumber"] = mfa_serial
-            kwargs["TokenCode"] = token_code
-        elif mfa_serial and not token_code:
-            token_code = prompt_mfa_token(mfa_serial)
+        if mfa_serial:
+            if not token_code:
+                token_code = _read_mfa_token_from_command() or prompt_mfa_token(mfa_serial)
             kwargs["SerialNumber"] = mfa_serial
             kwargs["TokenCode"] = token_code
 
+        mfa_notice = " with an MFA code" if mfa_serial else ""
         typer.echo(
-            f"Requesting session token using profile [{source_profile}] "
+            f"Requesting session token{mfa_notice} using profile [{source_profile}] "
             f"via regional STS endpoint [{sts_region}] for {duration} seconds..."
         )
         response = sts.get_session_token(**kwargs)

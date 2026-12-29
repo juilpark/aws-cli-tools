@@ -54,6 +54,10 @@ class HandoffPaths:
         return self.home / ".aws/config"
 
     @property
+    def settings(self):
+        return self.root / "settings.toml"
+
+    @property
     def last_result(self):
         return self.root / "last-result.txt"
 
@@ -69,7 +73,16 @@ class Settings:
 
 def load_settings(paths):
     try:
-        local = tomllib.loads((paths.root / "settings.toml").read_text())
+        local = tomllib.loads(paths.settings.read_text())
+    except FileNotFoundError:
+        raise HandoffError("Run aws-cli-tools sso-handoff login in a terminal to create settings.toml.") from None
+    except (OSError, ValueError):
+        raise HandoffError("Could not read sso-handoff settings.toml.") from None
+    return _validate_settings(paths, local)
+
+
+def _validate_settings(paths, local):
+    try:
         profile, account, permission, aws_cli = (
             local[key] for key in ("profile", "account_id", "permission_set", "aws_cli")
         )
@@ -106,6 +119,21 @@ def load_settings(paths):
     except (OSError, KeyError, TypeError, ValueError, ConfigNotFound, ConfigParseError):
         raise HandoffError("Configure a direct AWS IAM Identity Center profile in ~/.aws/config.") from None
     return Settings(profile, account, permission, aws_cli, region)
+
+
+def save_initial_settings(paths, *, profile, account_id, permission_set, aws_cli):
+    local = {
+        "profile": profile,
+        "account_id": account_id,
+        "permission_set": permission_set,
+        "aws_cli": aws_cli,
+    }
+    _validate_settings(paths, local)
+    content = "".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in local.items())
+    with _locked(paths):
+        if paths.settings.exists() or paths.settings.is_symlink():
+            raise HandoffError("settings.toml already exists. Run login again to use it.")
+        _atomic_write(paths.settings, content.encode())
 
 
 def _aws_env(paths, *, use_profile):

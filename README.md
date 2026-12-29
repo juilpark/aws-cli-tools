@@ -45,25 +45,20 @@ uv run aws-cli-tools --help
 
 Mac의 AWS CLI v2와 기존 IAM Identity Center 계정을 사용합니다. Hermes 이미지에는 AWS CLI, Terraform, Python 3.11 이상이 필요합니다. 로컬 Docker Desktop에서 Hermes를 실행하고, LaunchAgent는 Mac에 로그인한 사용자로 실행합니다.
 
-1. **Mac에서 읽기 전용 SSO 프로필로 로그인합니다.** 기존 프로필이 없다면 `aws configure sso --profile hermes-readonly`를 실행해 읽기 전용 권한 세트를 선택합니다. SSO 프로필은 Mac의 `~/.aws/config`에 둡니다. 아래 파일을 저장소 밖에 만들고 실제 값으로 채웁니다.
+1. **Mac에서 읽기 전용 SSO 프로필로 로그인합니다.** 기존 프로필이 없다면 `aws configure sso --profile hermes-readonly`를 실행해 읽기 전용 권한 세트를 선택합니다. SSO 프로필은 Mac의 `~/.aws/config`에 둡니다.
 
    ```bash
-   mkdir -p -m 700 "$HOME/.config/aws-cli-tools/sso-handoff"
-   command -v aws
+   uv sync
+   uv run aws-cli-tools sso-handoff login
    ```
 
-   `~/.config/aws-cli-tools/sso-handoff/settings.toml` 예시
+   첫 실행에 `settings.toml`이 없으면 위자드가 프로필 이름, AWS 계정 ID, 읽기 전용 권한 세트 이름, AWS CLI 경로를 묻습니다. `PATH`에서 AWS CLI를 찾으면 해당 경로가 기본값으로 표시됩니다. 위자드는 값을 검증한 뒤 `~/.config/aws-cli-tools/sso-handoff/settings.toml`에 저장합니다. 터미널 입력 없이 실행하려면 같은 경로에 아래 형식의 파일을 미리 만들어 두세요.
 
    ```toml
    profile = "hermes-readonly"
    account_id = "<12자리 AWS 계정 ID>"
    permission_set = "<정확한 읽기 전용 권한 세트 이름>"
    aws_cli = "/opt/homebrew/bin/aws" # command -v aws 결과로 교체
-   ```
-
-   ```bash
-   uv sync
-   uv run aws-cli-tools sso-handoff login
    ```
 
    AWS CLI가 Mac 브라우저에서 로그인을 시작합니다. 갱신기는 지정한 SSO 프로필의 계정과 권한 세트를 확인하고, 내보낸 임시 자격 증명으로 STS를 호출해 계정과 `AWSReservedSSO_<권한 세트>_<접미사>` 역할이 일치할 때만 전달합니다. [AWS CLI SSO 설정](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html) · [Identity Center 역할 이름](https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html)
@@ -145,8 +140,15 @@ uv run aws-cli-tools login --source-profile example_source_profile --target-prof
 - `source_profile`로 AWS STS에 세션 토큰을 요청합니다.
 - 발급된 임시 자격 증명을 `target_profile`에 기록합니다.
 - 가능하면 `~/.aws/config`에서 원본 프로필 설정도 함께 복사합니다.
-- MFA가 필요한 경우, 먼저 Rich 스타일의 안내 박스를 보여준 뒤 OTP를 입력받습니다.
-- `--token-code`를 직접 넘기면 별도 프롬프트 없이 바로 진행합니다.
+- MFA가 필요한 경우 `--token-code`를 우선 사용합니다. 생략하면 `AWS_MFA_TOKEN_COMMAND`를 시도하고, 코드를 가져오지 못하면 Rich OTP 프롬프트에서 직접 입력받습니다.
+
+Proton Pass에 AWS IAM 사용자의 MFA를 등록해 두었다면 로컬 `.env`에 아래 설정을 추가할 수 있습니다. `pass-cli`에 로그인한 상태에서 Vault와 항목 이름을 본인의 **AWS MFA 항목**에 맞게 바꾸세요.
+
+```dotenv
+AWS_MFA_TOKEN_COMMAND='pass-cli item totp --vault-name "Personal" --item-title "AWS MFA" --field totp --output json | jq -er ".totp"'
+```
+
+이 설정은 `login`과 같은 로그인 흐름을 사용하는 SSM 재인증에 적용됩니다. 셸 명령을 실행하므로 신뢰하는 로컬 명령만 지정하세요. 명령이 10초 안에 성공하고 표준 출력에 숫자 6자리만 있으면 그 값을 STS 요청에 사용합니다. 명령이 실패하거나 출력 형식이 맞지 않으면 직접 입력으로 전환합니다. AWS가 코드를 거부하면 로그인 오류가 표시되며, 필요하면 `--token-code`로 직접 입력해 다시 실행할 수 있습니다. [Proton Pass CLI TOTP 문서](https://developer.proton.me/pass-cli/reference/item-totp)
 
 자주 쓰는 옵션:
 
@@ -464,7 +466,7 @@ uv run python3 main.py --help
 
 ### 버전 정보
 
-현재 문서 기준 최신 애플리케이션 버전은 `0.10.0`입니다.
+현재 문서 기준 최신 애플리케이션 버전은 `0.11.0`입니다.
 
 ## 개발 메모
 

@@ -1,7 +1,9 @@
 import importlib
 import configparser
+import subprocess
 from unittest.mock import Mock
 
+import pytest
 from botocore.exceptions import ClientError
 
 from aws_cli_tools.app import app
@@ -57,6 +59,10 @@ def test_login_updates_credentials_and_syncs_config(tmp_path, monkeypatch, cli_r
     )
     monkeypatch.setattr(login_module.boto3, "Session", lambda profile_name: FakeSession(sts_client))
 
+    monkeypatch.setenv("AWS_MFA_TOKEN_COMMAND", "unused")
+    run = Mock()
+    monkeypatch.setattr(login_module.subprocess, "run", run)
+
     result = cli_runner.invoke(
         app,
         [
@@ -74,6 +80,7 @@ def test_login_updates_credentials_and_syncs_config(tmp_path, monkeypatch, cli_r
         ],
     )
 
+    run.assert_not_called()
     assert result.exit_code == 0
     assert sts_client.calls == [
         {
@@ -95,9 +102,23 @@ def test_login_updates_credentials_and_syncs_config(tmp_path, monkeypatch, cli_r
     assert config.get("profile sandbox", "output") == "json"
     assert "Successfully updated [sandbox]" in result.stdout
     assert "Synced config for [profile sandbox] from [profile source]" in result.stdout
+    assert "Requesting session token with an MFA code" in result.stdout
+    assert "Retrieving an MFA code" not in result.stderr
 
 
-def test_login_prompts_for_mfa_token_when_serial_is_given(tmp_path, monkeypatch, cli_runner):
+@pytest.mark.parametrize(
+    ("command_result", "expected_code"),
+    [
+        (None, "123456"),
+        (b"012345\n", "012345"),
+        (b"debug output\n012345\n", "123456"),
+        (subprocess.CalledProcessError(1, "test", output=b"012345"), "123456"),
+        (subprocess.TimeoutExpired("test", 10, output=b"012345"), "123456"),
+        (FileNotFoundError(), "123456"),
+    ],
+    ids=["unset", "valid", "bad-output", "failed", "timeout", "missing"],
+)
+def test_login_uses_mfa_command_or_prompts(tmp_path, monkeypatch, cli_runner, command_result, expected_code):
     login_module = importlib.import_module("aws_cli_tools.commands.login")
 
     aws_dir = tmp_path / ".aws"
@@ -122,6 +143,17 @@ def test_login_prompts_for_mfa_token_when_serial_is_given(tmp_path, monkeypatch,
     )
     monkeypatch.setattr(login_module.boto3, "Session", lambda profile_name: FakeSession(sts_client))
 
+    run = Mock()
+    monkeypatch.setattr(login_module.subprocess, "run", run)
+    if command_result is None:
+        monkeypatch.delenv("AWS_MFA_TOKEN_COMMAND", raising=False)
+    else:
+        monkeypatch.setenv("AWS_MFA_TOKEN_COMMAND", "test-command | filter")
+        if isinstance(command_result, bytes):
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=command_result)
+        else:
+            run.side_effect = command_result
+
     result = cli_runner.invoke(
         app,
         [
@@ -139,11 +171,27 @@ def test_login_prompts_for_mfa_token_when_serial_is_given(tmp_path, monkeypatch,
         {
             "DurationSeconds": 28800,
             "SerialNumber": "arn:aws:iam::123456789012:mfa/test-user",
-            "TokenCode": "123456",
+            "TokenCode": expected_code,
         }
     ]
-    assert "OTP Login" in result.stdout
-    assert "OTP:" in result.stdout
+    assert ("OTP Login" in result.stdout) == (expected_code == "123456")
+    assert "Requesting session token with an MFA code" in result.stdout
+    assert "012345" not in result.output
+    assert ("Retrieving an MFA code" in result.stderr) == (command_result is not None)
+    failed = command_result is not None and expected_code == "123456"
+    assert ("did not provide a valid OTP" in result.stderr) == failed
+    if command_result is None:
+        run.assert_not_called()
+    else:
+        run.assert_called_once_with(
+            "test-command | filter",
+            shell=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=True,
+        )
 
 
 def test_login_prints_aws_error_and_exits_nonzero(tmp_path, monkeypatch, cli_runner):
@@ -215,7 +263,11 @@ def test_run_login_can_be_called_directly_without_typer_option_defaults(tmp_path
     )
     monkeypatch.setattr(login_module.boto3, "Session", lambda profile_name: FakeSession(sts_client))
 
+    monkeypatch.setenv("AWS_MFA_TOKEN_COMMAND", "unused")
+    run = Mock()
+    monkeypatch.setattr(login_module.subprocess, "run", run)
     login_module.run_login(source_profile="source")
+    run.assert_not_called()
 
     credentials = configparser.ConfigParser()
     credentials.read(credentials_path)

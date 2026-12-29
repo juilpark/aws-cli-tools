@@ -10,7 +10,7 @@
 
 ## Versioning Policy
 
-- Current application version: `0.10.0`
+- Current application version: `0.11.0`
 - Do not bump the MAJOR version unless the user explicitly asks for it.
 - Bump the MINOR version when existing functionality is changed in a meaningful way or new functionality is added.
 - Bump the PATCH version for typo fixes, bug fixes, and internal refactors that do not intentionally expand the feature set.
@@ -24,7 +24,7 @@ The project currently exposes five CLI commands:
    - Uses `boto3` STS to request a temporary session token.
    - Writes temporary credentials into `~/.aws/credentials`.
    - Syncs profile settings from the source profile into `~/.aws/config`.
-   - When MFA is required and no `--token-code` is provided, shows a Rich-styled OTP notice box before collecting the code from the terminal prompt.
+   - When MFA is required, uses `--token-code`, then tries `AWS_MFA_TOKEN_COMMAND`, then shows the Rich OTP prompt as needed.
 2. `region-loop`
    - Prompts for an `aws ...` CLI command.
    - Fetches all AWS regions through EC2.
@@ -95,6 +95,7 @@ Be careful when changing this:
 - Expected variable from `.env-example`:
   - `AWS_SOURCE_PROFILE`
   - `AWS_MFA_SERIAL`
+  - `AWS_MFA_TOKEN_COMMAND`
   - `AWS_REGION_PRIORITY`
 - `.env` is gitignored and should not be committed.
 
